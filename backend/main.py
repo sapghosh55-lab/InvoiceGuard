@@ -6,6 +6,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 import csv
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import io
 import json
 import os
@@ -23,6 +24,7 @@ from audit_engine import (
     _find_vendor_by_name,
     _normalize_text,
     check_msme_compliance,
+    compute_effective_unit_price,
     run_audit,
     run_audit_async,
     validate_gstin,
@@ -31,7 +33,7 @@ from database import Base, SessionLocal, engine, get_db
 from demo_samples import DEMO_SAMPLES, get_demo_sample
 from dispute_generator import generate_dispute_message
 from extractor import extract_invoice_from_bytes, extract_invoice_from_file
-from models import Invoice, InvoiceItem, Vendor
+from models import Invoice, InvoiceItem, PriceChangeLog, Vendor
 from realtime import broadcaster, format_sse_data
 from schemas import (
     ApproveInvoiceRequest,
@@ -48,6 +50,7 @@ from schemas import (
     InvoiceItemOut,
     InvoiceSummaryOut,
     LineItemAuditResult,
+    PriceChangeLogOut,
     PriceTrendPoint,
     VendorItemPriceTrend,
     VendorScorecardOut,
@@ -67,7 +70,7 @@ def _ensure_schema_up_to_date() -> None:
     if inspector.has_table("invoices"):
         cols = {col["name"] for col in inspector.get_columns("invoices")}
         required = {"is_rcm_applicable", "payment_due_date"}
-        if not required.issubset(cols):
+        if not required.issubset(cols) or not inspector.has_table("price_change_logs"):
             Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
 
@@ -241,7 +244,11 @@ def _count_price_hikes(invoices: list[Invoice]) -> int:
     for invoice in invoices:
         flags = _extract_all_flags(invoice)
         if flags:
-            count += sum(1 for flag in flags if flag.get("category") == "PRICE_HIKE")
+            count += sum(
+                1
+                for flag in flags
+                if flag.get("category") in ("PRICE_HIKE", "CUMULATIVE_PRICE_CREEP")
+            )
         else:
             count += sum(
                 1
@@ -268,7 +275,13 @@ def _compute_dashboard_impact_metrics(
             for flag in flags:
                 cat = flag.get("category")
                 impact = float(flag.get("financial_impact") or 0.0)
-                if cat in ("PRICE_HIKE", "MATH_ERROR", "DUPLICATE", "TAX_SLAB_MISMATCH"):
+                if cat in (
+                    "PRICE_HIKE",
+                    "CUMULATIVE_PRICE_CREEP",
+                    "MATH_ERROR",
+                    "DUPLICATE",
+                    "TAX_SLAB_MISMATCH",
+                ):
                     direct_cash_saved += impact
                 if cat in (
                     "GSTIN_INVALID",
@@ -366,6 +379,7 @@ def _persist_audited_invoice(
             if item_res and item_res.flags
             else None
         )
+        eff_price = compute_effective_unit_price(item)
         db.add(
             InvoiceItem(
                 invoice_id=invoice.id,
@@ -373,13 +387,62 @@ def _persist_audited_invoice(
                 item_name=item.item_name.strip(),
                 hsn_code=item.hsn_code.strip() if item.hsn_code else None,
                 quantity=item.quantity,
-                unit_price=item.unit_price,
+                unit_price=float(eff_price),
                 tax_rate=item.tax_rate,
                 line_total=round(item.line_total, 2),
                 is_flagged=is_flagged,
                 flag_reason=flag_reason,
             )
         )
+
+        # Auto-log PriceChangeLog for every price increase above last historical price
+        if item_res and item_res.last_price is not None:
+            last_p = Decimal(str(item_res.last_price)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            base_p = Decimal(
+                str(item_res.base_price if item_res.base_price is not None else item_res.last_price)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            if eff_price > last_p and last_p > Decimal("0"):
+                hike_vs_last = (
+                    ((eff_price - last_p) / last_p) * Decimal("100")
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                hike_vs_base = (
+                    (((eff_price - base_p) / base_p) * Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    if base_p > Decimal("0")
+                    else hike_vs_last
+                )
+                extra_cost = (
+                    (eff_price - last_p) * Decimal(str(item.quantity))
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if hike_vs_last >= Decimal("5.0") or hike_vs_base >= Decimal("10.0"):
+                    sev = "HIGH"
+                elif hike_vs_last >= Decimal("3.0") or hike_vs_base >= Decimal("5.0"):
+                    sev = "MEDIUM"
+                else:
+                    sev = "LOW"
+
+                db.add(
+                    PriceChangeLog(
+                        vendor_id=vendor.id,
+                        invoice_id=invoice.id,
+                        canonical_item_name=(
+                            item_res.matched_historical_name or item.item_name.strip()
+                        ),
+                        hsn_code=item.hsn_code.strip() if item.hsn_code else None,
+                        previous_price=float(last_p),
+                        new_price=float(eff_price),
+                        base_price=float(base_p),
+                        hike_vs_last_pct=float(hike_vs_last),
+                        hike_vs_base_pct=float(hike_vs_base),
+                        quantity=item.quantity,
+                        extra_cost=float(extra_cost),
+                        severity=sev,
+                    )
+                )
 
     db.commit()
     db.refresh(invoice)
@@ -921,7 +984,9 @@ def get_vendor_scorecards(db: Session = Depends(get_db)) -> list[VendorScorecard
 
             if flags:
                 price_hiked_items += sum(
-                    1 for flag in flags if flag.get("category") == "PRICE_HIKE"
+                    1
+                    for flag in flags
+                    if flag.get("category") in ("PRICE_HIKE", "CUMULATIVE_PRICE_CREEP")
                 )
             else:
                 price_hiked_items += sum(
@@ -986,6 +1051,44 @@ def get_vendor_scorecards(db: Session = Depends(get_db)) -> list[VendorScorecard
 
     scorecards.sort(key=lambda s: (-s.trust_score, s.vendor_name.lower()))
     return scorecards
+
+
+@app.get(
+    "/api/analytics/price-hike-log",
+    response_model=list[PriceChangeLogOut],
+    tags=["Analytics"],
+)
+def get_price_hike_log(db: Session = Depends(get_db)) -> list[PriceChangeLogOut]:
+    """Return chronological feed of every tracked unit-price increase across all vendors."""
+    rows = (
+        db.query(PriceChangeLog, Vendor, Invoice)
+        .join(Vendor, PriceChangeLog.vendor_id == Vendor.id)
+        .join(Invoice, PriceChangeLog.invoice_id == Invoice.id)
+        .order_by(PriceChangeLog.recorded_at.desc(), PriceChangeLog.id.desc())
+        .all()
+    )
+    return [
+        PriceChangeLogOut(
+            id=log.id,
+            vendor_id=vendor.id,
+            vendor_name=vendor.name,
+            invoice_id=invoice.id,
+            invoice_number=invoice.invoice_number,
+            invoice_date=invoice.invoice_date,
+            canonical_item_name=log.canonical_item_name,
+            hsn_code=log.hsn_code,
+            previous_price=float(log.previous_price),
+            new_price=float(log.new_price),
+            base_price=float(log.base_price),
+            hike_vs_last_pct=log.hike_vs_last_pct,
+            hike_vs_base_pct=log.hike_vs_base_pct,
+            quantity=log.quantity,
+            extra_cost=float(log.extra_cost),
+            severity=log.severity,  # type: ignore[arg-type]
+            recorded_at=log.recorded_at,
+        )
+        for log, vendor, invoice in rows
+    ]
 
 
 @app.get("/api/export/csv", tags=["Export"])

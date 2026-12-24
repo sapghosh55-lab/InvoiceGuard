@@ -5,6 +5,7 @@ const API_BASE_URL = (
 export type Severity = "HIGH" | "MEDIUM" | "LOW";
 export type FlagCategory =
   | "PRICE_HIKE"
+  | "CUMULATIVE_PRICE_CREEP"
   | "MATH_ERROR"
   | "GSTIN_INVALID"
   | "GSTIN_CANCELLED"
@@ -54,6 +55,13 @@ export interface LineItemAuditResult {
   flags: AuditFlag[];
   historical_avg_price: number | null;
   price_hike_pct: number | null;
+  matched_historical_name?: string | null;
+  last_price?: number | null;
+  avg_price?: number | null;
+  base_price?: number | null;
+  hike_vs_last_pct?: number | null;
+  hike_vs_base_pct?: number | null;
+  extra_cost?: number;
 }
 
 export interface GstinVerificationInfo {
@@ -208,6 +216,26 @@ export interface VendorScorecardOut {
   total_invoices: number;
   flagged_invoices: number;
   total_at_risk_amount: number;
+}
+
+export interface PriceChangeLogOut {
+  id: number;
+  vendor_id: number;
+  vendor_name: string;
+  invoice_id: number;
+  invoice_number: string;
+  invoice_date: string;
+  canonical_item_name: string;
+  hsn_code: string | null;
+  previous_price: number;
+  new_price: number;
+  base_price: number;
+  hike_vs_last_pct: number;
+  hike_vs_base_pct: number;
+  quantity: number;
+  extra_cost: number;
+  severity: Severity;
+  recorded_at: string;
 }
 
 export interface DisputeGenerateRequest {
@@ -414,6 +442,10 @@ export async function getPriceTrends(params?: {
 
 export async function getVendorScorecards(): Promise<VendorScorecardOut[]> {
   return apiFetch<VendorScorecardOut[]>("/api/analytics/vendor-scorecards");
+}
+
+export async function getPriceHikeLog(): Promise<PriceChangeLogOut[]> {
+  return apiFetch<PriceChangeLogOut[]>("/api/analytics/price-hike-log");
 }
 
 export function getExportCsvUrl(): string {

@@ -11,13 +11,14 @@ def _format_inr(amount: float) -> str:
 
 
 def _format_issue_en(flag: AuditFlag) -> str:
-    if flag.category == "PRICE_HIKE" and flag.item_name:
+    if flag.category in ("PRICE_HIKE", "CUMULATIVE_PRICE_CREEP") and flag.item_name:
         prev = _format_inr(flag.previous_rate or 0.0)
         new = _format_inr(flag.new_rate or 0.0)
-        pct = f"+{flag.percentage_increase:.1f}%" if flag.percentage_increase is not None else ""
+        pct = f"+{flag.percentage_increase:.2f}%" if flag.percentage_increase is not None else ""
         impact = _format_inr(flag.financial_impact)
+        label = "Cumulative Price Creep" if flag.category == "CUMULATIVE_PRICE_CREEP" else "Price Hike"
         return (
-            f"- Price Hike ({flag.item_name}): Billed {new} vs historical rate {prev} "
+            f"- {label} ({flag.item_name}): Billed {new} vs baseline rate {prev} "
             f"({pct}, extra cost {impact})."
         )
     if flag.category == "MATH_ERROR":
@@ -38,13 +39,13 @@ def _format_issue_en(flag: AuditFlag) -> str:
 
 
 def _format_issue_hi(flag: AuditFlag) -> str:
-    if flag.category == "PRICE_HIKE" and flag.item_name:
+    if flag.category in ("PRICE_HIKE", "CUMULATIVE_PRICE_CREEP") and flag.item_name:
         prev = _format_inr(flag.previous_rate or 0.0)
         new = _format_inr(flag.new_rate or 0.0)
-        pct = f"+{flag.percentage_increase:.1f}%" if flag.percentage_increase is not None else ""
+        pct = f"+{flag.percentage_increase:.2f}%" if flag.percentage_increase is not None else ""
         impact = _format_inr(flag.financial_impact)
         return (
-            f"- मूल्य वृद्धि ({flag.item_name}): बिल दर {new} बनाम पिछली औसत दर {prev} "
+            f"- मूल्य वृद्धि ({flag.item_name}): बिल दर {new} बनाम पिछली दर {prev} "
             f"({pct}, अतिरिक्त राशि {impact})।"
         )
     if flag.category == "MATH_ERROR":
@@ -65,13 +66,13 @@ def _format_issue_hi(flag: AuditFlag) -> str:
 
 
 def _format_issue_bn(flag: AuditFlag) -> str:
-    if flag.category == "PRICE_HIKE" and flag.item_name:
+    if flag.category in ("PRICE_HIKE", "CUMULATIVE_PRICE_CREEP") and flag.item_name:
         prev = _format_inr(flag.previous_rate or 0.0)
         new = _format_inr(flag.new_rate or 0.0)
-        pct = f"+{flag.percentage_increase:.1f}%" if flag.percentage_increase is not None else ""
+        pct = f"+{flag.percentage_increase:.2f}%" if flag.percentage_increase is not None else ""
         impact = _format_inr(flag.financial_impact)
         return (
-            f"- মূল্যবৃদ্ধি ({flag.item_name}): বিল করা দর {new}, পূর্বের গড় দর {prev} "
+            f"- মূল্যবৃদ্ধি ({flag.item_name}): বিল করা দর {new}, পূর্বের দর {prev} "
             f"({pct}, অতিরিক্ত খরচ {impact})।"
         )
     if flag.category == "MATH_ERROR":

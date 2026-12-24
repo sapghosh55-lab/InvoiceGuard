@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
@@ -89,3 +89,33 @@ class InvoiceItem(Base):
 
     invoice: Mapped["Invoice"] = relationship("Invoice", back_populates="items")
     vendor: Mapped["Vendor"] = relationship("Vendor", back_populates="items")
+
+
+class PriceChangeLog(Base):
+    """Chronological audit log of every unit-price increase per vendor & item."""
+
+    __tablename__ = "price_change_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    vendor_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("vendors.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    invoice_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    canonical_item_name: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    hsn_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    previous_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    new_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    base_price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    hike_vs_last_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    hike_vs_base_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    quantity: Mapped[float] = mapped_column(Float, nullable=False)
+    extra_cost: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
+    severity: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False, index=True
+    )
+
+    vendor: Mapped["Vendor"] = relationship("Vendor")
+    invoice: Mapped["Invoice"] = relationship("Invoice")

@@ -25,7 +25,8 @@ const CATEGORY_LABELS: Record<FlagCategory, string> = {
   TAX_SLAB_MISMATCH: "HSN GST Slab Mismatch",
   MATH_ERROR: "Tax / Math Discrepancy",
   DUPLICATE: "Duplicate Invoice Detected",
-  PRICE_HIKE: "Silent Price Hike Detected",
+  PRICE_HIKE: "Price Hike Detected",
+  CUMULATIVE_PRICE_CREEP: "Cumulative Price Creep Detected",
   RCM_COMPLIANCE: "GST RCM Self-Invoicing Required",
   MSME_43BH: "MSME Sec. 43B(h) Payment Deadline",
 };
@@ -46,7 +47,7 @@ function SeverityPill({ severity }: { severity: AuditFlag["severity"] }) {
     );
   }
   return (
-    <span className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600 border border-slate-200/80">
+    <span className="inline-flex items-center rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700 border border-sky-200/80">
       LOW
     </span>
   );
@@ -271,32 +272,77 @@ export default function AuditReportPane({
                   is_flagged,
                   flags,
                   historical_avg_price,
-                  price_hike_pct,
+                  matched_historical_name,
+                  last_price,
+                  base_price,
+                  hike_vs_last_pct,
+                  hike_vs_base_pct,
                 } = row;
-                const hikeFlag = flags.find((f) => f.category === "PRICE_HIKE");
+                const priceFlag = flags.find(
+                  (f) =>
+                    f.category === "PRICE_HIKE" ||
+                    f.category === "CUMULATIVE_PRICE_CREEP"
+                );
                 const mathFlag = flags.find((f) => f.category === "MATH_ERROR");
                 const slabFlag = flags.find(
                   (f) => f.category === "TAX_SLAB_MISMATCH"
                 );
+                const hasHighOrMed = flags.some(
+                  (f) => f.severity === "HIGH" || f.severity === "MEDIUM"
+                );
+                const isLowOnly = is_flagged && !hasHighOrMed;
+                const showFuzzyMatch =
+                  matched_historical_name &&
+                  matched_historical_name.trim().toLowerCase() !==
+                    item.item_name.trim().toLowerCase();
+
+                const pillStyle =
+                  priceFlag?.severity === "LOW"
+                    ? "bg-sky-50 text-sky-700 border-sky-200/80"
+                    : priceFlag?.severity === "MEDIUM"
+                      ? "bg-amber-50 text-amber-700 border-amber-200/80"
+                      : "bg-rose-50 text-rose-700 border-rose-200/70";
+
+                const showCumulativeLine =
+                  base_price !== null &&
+                  base_price !== undefined &&
+                  last_price !== null &&
+                  last_price !== undefined &&
+                  Math.abs(base_price - last_price) > 0.009 &&
+                  hike_vs_base_pct !== null &&
+                  hike_vs_base_pct !== undefined;
 
                 return (
                   <tr
                     key={`${item.item_name}-${idx}`}
                     className={
-                      is_flagged
+                      hasHighOrMed
                         ? "bg-rose-50/50 border-l-2 border-l-rose-500"
-                        : "hover:bg-slate-50/70 transition-colors"
+                        : isLowOnly
+                          ? "bg-sky-50/40 border-l-2 border-l-sky-400"
+                          : "hover:bg-slate-50/70 transition-colors"
                     }
                   >
                     <td className="px-4 py-3.5 align-top">
                       <div className="font-medium text-[#0F172A]">
                         {item.item_name}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-slate-500 tabular-nums">
-                        HSN {item.hsn_code || "—"} · GST {item.tax_rate}%
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                        <span>
+                          HSN {item.hsn_code || "—"} · GST {item.tax_rate}%
+                        </span>
+                        {showFuzzyMatch && (
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-indigo-700 border border-indigo-200/70">
+                            Matched: {matched_historical_name}
+                          </span>
+                        )}
                       </div>
                       {is_flagged && flags.length > 0 && (
-                        <p className="mt-1.5 text-xs font-medium text-rose-700">
+                        <p
+                          className={`mt-1.5 text-xs font-medium ${
+                            isLowOnly ? "text-sky-700" : "text-rose-700"
+                          }`}
+                        >
                           {flags[0].message}
                         </p>
                       )}
@@ -306,11 +352,15 @@ export default function AuditReportPane({
                     </td>
                     <td className="whitespace-nowrap px-3 py-3.5 text-right align-top font-medium text-[#0F172A] tabular-nums">
                       <div>{formatINR(item.unit_price)}</div>
-                      {historical_avg_price !== null && (
-                        <div className="mt-0.5 text-[11px] font-normal text-slate-500">
-                          Avg {formatINR(historical_avg_price)}
-                        </div>
-                      )}
+                      {(last_price ?? historical_avg_price) !== null &&
+                        (last_price ?? historical_avg_price) !== undefined && (
+                          <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                            Last{" "}
+                            {formatINR(
+                              (last_price ?? historical_avg_price) as number
+                            )}
+                          </div>
+                        )}
                     </td>
                     <td className="whitespace-nowrap px-3 py-3.5 text-right align-top font-medium text-[#0F172A] tabular-nums">
                       {formatINR(item.line_total)}
@@ -322,15 +372,30 @@ export default function AuditReportPane({
                           Verified
                         </span>
                       ) : (
-                        <div className="flex flex-col items-start gap-1">
-                          {hikeFlag && price_hike_pct !== null && (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 border border-rose-200/70 tabular-nums">
-                              +{price_hike_pct.toFixed(1)}% ↑ vs{" "}
-                              {historical_avg_price !== null
-                                ? formatINR(historical_avg_price)
-                                : "avg"}
-                            </span>
-                          )}
+                        <div className="flex flex-col items-start gap-1.5">
+                          {priceFlag &&
+                            hike_vs_last_pct !== null &&
+                            hike_vs_last_pct !== undefined &&
+                            last_price !== null &&
+                            last_price !== undefined && (
+                              <div className="space-y-0.5">
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold tabular-nums ${pillStyle}`}
+                                >
+                                  {hike_vs_last_pct >= 0 ? "+" : ""}
+                                  {hike_vs_last_pct.toFixed(2)}% vs last (
+                                  {formatINR(last_price)})
+                                </span>
+                                {showCumulativeLine && (
+                                  <div className="pl-1 text-[11px] font-medium text-slate-600 tabular-nums">
+                                    Cumulative:{" "}
+                                    {hike_vs_base_pct >= 0 ? "+" : ""}
+                                    {hike_vs_base_pct.toFixed(2)}% vs base (
+                                    {formatINR(base_price)})
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           {mathFlag && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-xs font-semibold text-rose-700 border border-rose-200/70 tabular-nums">
                               <AlertTriangle className="h-3 w-3 text-rose-600" />

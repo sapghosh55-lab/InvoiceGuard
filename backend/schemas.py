@@ -44,6 +44,7 @@ class AuditFlag(BaseModel):
     severity: Literal["HIGH", "MEDIUM", "LOW"]
     category: Literal[
         "PRICE_HIKE",
+        "CUMULATIVE_PRICE_CREEP",
         "MATH_ERROR",
         "GSTIN_INVALID",
         "GSTIN_CANCELLED",
@@ -76,6 +77,13 @@ class LineItemAuditResult(BaseModel):
     flags: list[AuditFlag] = Field(default_factory=list)
     historical_avg_price: Optional[float] = None
     price_hike_pct: Optional[float] = None
+    matched_historical_name: Optional[str] = None
+    last_price: Optional[float] = None
+    avg_price: Optional[float] = None
+    base_price: Optional[float] = None
+    hike_vs_last_pct: Optional[float] = None
+    hike_vs_base_pct: Optional[float] = None
+    extra_cost: float = 0.0
 
 
 class GstinVerificationInfo(BaseModel):
@@ -277,3 +285,27 @@ class WebhookIngestResponse(BaseModel):
     invoice_id: int
     source: str
     audit_result: AuditResultResponse
+
+
+class PriceChangeLogOut(BaseModel):
+    """Serialized chronological price-hike audit log entry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    vendor_id: int
+    vendor_name: str
+    invoice_id: int
+    invoice_number: str
+    invoice_date: str
+    canonical_item_name: str
+    hsn_code: Optional[str] = None
+    previous_price: float
+    new_price: float
+    base_price: float
+    hike_vs_last_pct: float
+    hike_vs_base_pct: float
+    quantity: float
+    extra_cost: float
+    severity: Literal["LOW", "MEDIUM", "HIGH"]
+    recorded_at: datetime

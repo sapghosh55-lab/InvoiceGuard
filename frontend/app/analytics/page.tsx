@@ -23,8 +23,10 @@ import {
 import {
   formatDateIN,
   formatINR,
+  getPriceHikeLog,
   getPriceTrends,
   getVendorScorecards,
+  PriceChangeLogOut,
   VendorItemPriceTrend,
   VendorScorecardOut,
 } from "@/lib/api";
@@ -102,15 +104,21 @@ function pickInitialSelection(trends: VendorItemPriceTrend[]) {
 export default function PriceAnalyticsPage() {
   const [trends, setTrends] = useState<VendorItemPriceTrend[]>([]);
   const [scorecards, setScorecards] = useState<VendorScorecardOut[]>([]);
+  const [hikeLog, setHikeLog] = useState<PriceChangeLogOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedVendor, setSelectedVendor] = useState("");
   const [selectedItem, setSelectedItem] = useState("");
 
   const applyData = useCallback(
-    (trendsData: VendorItemPriceTrend[], cardsData: VendorScorecardOut[]) => {
+    (
+      trendsData: VendorItemPriceTrend[],
+      cardsData: VendorScorecardOut[],
+      logData: PriceChangeLogOut[]
+    ) => {
       setTrends(trendsData);
       setScorecards(cardsData);
+      setHikeLog(logData);
       const initial = pickInitialSelection(trendsData);
       setSelectedVendor((prev) =>
         prev && trendsData.some((t) => t.vendor_name === prev)
@@ -130,11 +138,12 @@ export default function PriceAnalyticsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [trendsData, cardsData] = await Promise.all([
+      const [trendsData, cardsData, logData] = await Promise.all([
         getPriceTrends(),
         getVendorScorecards(),
+        getPriceHikeLog(),
       ]);
-      applyData(trendsData, cardsData);
+      applyData(trendsData, cardsData, logData);
     } catch (err) {
       setError(
         err instanceof Error
@@ -148,10 +157,10 @@ export default function PriceAnalyticsPage() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getPriceTrends(), getVendorScorecards()])
-      .then(([trendsData, cardsData]) => {
+    Promise.all([getPriceTrends(), getVendorScorecards(), getPriceHikeLog()])
+      .then(([trendsData, cardsData, logData]) => {
         if (active) {
-          applyData(trendsData, cardsData);
+          applyData(trendsData, cardsData, logData);
           setError(null);
         }
       })
@@ -701,6 +710,140 @@ export default function PriceAnalyticsPage() {
                             0.00%
                           </span>
                         )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Live Price-Hike Audit Log Table */}
+      <section className="rounded-xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)] overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-200/80 px-5 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              Live Price-Hike Audit Log
+            </h2>
+            <p className="text-xs text-slate-500">
+              Chronological record of every supplier unit-price increase tracked
+              across invoices
+            </p>
+          </div>
+          <span className="text-xs font-medium text-slate-500 tabular-nums">
+            {hikeLog.length} logged hikes
+          </span>
+        </div>
+
+        <div className="overflow-x-auto thin-scrollbar">
+          <table className="min-w-full divide-y divide-slate-200/80 text-left text-sm">
+            <thead className="sticky top-0 z-10 bg-slate-50/90 backdrop-blur text-xs font-medium uppercase tracking-wider text-slate-500">
+              <tr>
+                <th scope="col" className="px-4 py-3.5">
+                  Date
+                </th>
+                <th scope="col" className="px-4 py-3.5">
+                  Vendor
+                </th>
+                <th scope="col" className="px-4 py-3.5">
+                  Item
+                </th>
+                <th scope="col" className="px-4 py-3.5 text-right">
+                  Old Rate &rarr; New Rate
+                </th>
+                <th scope="col" className="px-4 py-3.5 text-right">
+                  % Hike
+                </th>
+                <th scope="col" className="px-4 py-3.5 text-right">
+                  Cumulative vs Base
+                </th>
+                <th scope="col" className="px-4 py-3.5 text-right">
+                  Extra Cost (₹)
+                </th>
+                <th scope="col" className="px-4 py-3.5">
+                  Severity
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/70 bg-white">
+              {loading ? (
+                Array.from({ length: 4 }).map((_, i) => (
+                  <tr key={i} className="animate-pulse">
+                    <td colSpan={8} className="px-4 py-3.5">
+                      <div className="h-4 w-full rounded bg-slate-100" />
+                    </td>
+                  </tr>
+                ))
+              ) : hikeLog.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={8}
+                    className="px-5 py-10 text-center text-xs text-slate-500"
+                  >
+                    No price increases recorded yet.
+                  </td>
+                </tr>
+              ) : (
+                hikeLog.map((entry) => {
+                  const sevClass =
+                    entry.severity === "HIGH"
+                      ? "bg-rose-50 text-rose-700 border-rose-200/70"
+                      : entry.severity === "MEDIUM"
+                        ? "bg-amber-50 text-amber-700 border-amber-200/70"
+                        : "bg-sky-50 text-sky-700 border-sky-200/80";
+
+                  return (
+                    <tr
+                      key={entry.id}
+                      className="transition-colors hover:bg-slate-50/80"
+                    >
+                      <td className="whitespace-nowrap px-4 py-3.5 text-slate-500 tabular-nums">
+                        <div>{formatDateIN(entry.invoice_date)}</div>
+                        <div className="font-mono text-[11px] text-slate-400">
+                          {entry.invoice_number}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 font-medium text-[#0F172A]">
+                        {entry.vendor_name}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <div className="font-medium text-[#0F172A]">
+                          {entry.canonical_item_name}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                          {entry.hsn_code ? `HSN ${entry.hsn_code} · ` : ""}
+                          Qty {entry.quantity}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right text-[#0F172A] tabular-nums">
+                        <span className="text-slate-500">
+                          {formatINR(entry.previous_price)}
+                        </span>{" "}
+                        <span className="text-slate-400">&rarr;</span>{" "}
+                        <span className="font-semibold">
+                          {formatINR(entry.new_price)}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right font-semibold text-[#0F172A] tabular-nums">
+                        +{entry.hike_vs_last_pct.toFixed(2)}%
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right text-slate-600 tabular-nums">
+                        <div>+{entry.hike_vs_base_pct.toFixed(2)}%</div>
+                        <div className="text-[11px] text-slate-400">
+                          Base {formatINR(entry.base_price)}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right font-semibold text-rose-600 tabular-nums">
+                        {formatINR(entry.extra_cost)}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5">
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${sevClass}`}
+                        >
+                          {entry.severity}
+                        </span>
                       </td>
                     </tr>
                   );

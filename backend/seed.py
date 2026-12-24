@@ -1,6 +1,7 @@
 """Standalone seed script and startup hook for InvoiceGuard historical data."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import json
 from typing import Any, Optional, TypedDict
 
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from audit_engine import compute_payment_due_date
 from database import Base, SessionLocal, engine
-from models import Invoice, InvoiceItem, Vendor
+from models import Invoice, InvoiceItem, PriceChangeLog, Vendor
 
 
 class _SeedItemSpec(TypedDict, total=False):
@@ -321,14 +322,14 @@ def _build_seed_data() -> list[_SeedVendorSpec]:
                             "item_name": "Havells 1.5mm Wire Coil",
                             "hsn_code": "8544",
                             "quantity": 15.0,
-                            "unit_price": 1420.00,
+                            "unit_price": 1440.00,
                             "tax_rate": 18.0,
                         },
                         {
                             "item_name": "Anchor Roma 6A Switch",
                             "hsn_code": "8536",
                             "quantity": 120.0,
-                            "unit_price": 37.00,
+                            "unit_price": 38.00,
                             "tax_rate": 18.0,
                         },
                         {
@@ -348,14 +349,14 @@ def _build_seed_data() -> list[_SeedVendorSpec]:
                             "item_name": "Havells 1.5mm Wire Coil",
                             "hsn_code": "8544",
                             "quantity": 20.0,
-                            "unit_price": 1450.00,
+                            "unit_price": 1460.00,
                             "tax_rate": 18.0,
                         },
                         {
                             "item_name": "Anchor Roma 6A Switch",
                             "hsn_code": "8536",
                             "quantity": 150.0,
-                            "unit_price": 38.00,
+                            "unit_price": 38.50,
                             "tax_rate": 18.0,
                         },
                         {
@@ -497,12 +498,19 @@ def seed_database(db: Session) -> bool:
         db.add(vendor)
         db.flush()
 
-        for inv_spec in vendor_spec["invoices"]:
+        # Track chronological prices per item so PriceChangeLog is seeded accurately
+        item_history: dict[str, list[Decimal]] = {}
+        ordered_invoices = sorted(
+            vendor_spec["invoices"], key=lambda inv: inv["invoice_date"]
+        )
+
+        for inv_spec in ordered_invoices:
             subtotal = 0.0
             total_gst = 0.0
             line_items: list[InvoiceItem] = []
             line_item_results_summary: list[dict[str, Any]] = []
             line_flags_map = inv_spec.get("line_item_flags", {})
+            pending_price_logs: list[dict[str, Any]] = []
 
             for idx, item_spec in enumerate(inv_spec["items"]):
                 line_total = round(item_spec["quantity"] * item_spec["unit_price"], 2)
@@ -513,6 +521,49 @@ def seed_database(db: Session) -> bool:
                 item_flags = line_flags_map.get(idx, [])
                 is_flagged = bool(item_spec.get("is_flagged", False) or item_flags)
                 flag_reason = item_spec.get("flag_reason")
+
+                item_key = item_spec["item_name"].strip().lower()
+                new_price_d = Decimal(str(item_spec["unit_price"])).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                hist_prices = item_history.get(item_key, [])
+                if hist_prices:
+                    last_price_d = hist_prices[-1]
+                    base_price_d = hist_prices[0]
+                    if new_price_d > last_price_d:
+                        hike_last = (
+                            ((new_price_d - last_price_d) / last_price_d)
+                            * Decimal("100")
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        hike_base = (
+                            ((new_price_d - base_price_d) / base_price_d)
+                            * Decimal("100")
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        extra_cost_d = (
+                            (new_price_d - last_price_d)
+                            * Decimal(str(item_spec["quantity"]))
+                        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        if hike_last >= Decimal("5.0") or hike_base >= Decimal("10.0"):
+                            sev = "HIGH"
+                        elif hike_last >= Decimal("3.0") or hike_base >= Decimal("5.0"):
+                            sev = "MEDIUM"
+                        else:
+                            sev = "LOW"
+                        pending_price_logs.append(
+                            {
+                                "canonical_item_name": item_spec["item_name"],
+                                "hsn_code": item_spec["hsn_code"],
+                                "previous_price": float(last_price_d),
+                                "new_price": float(new_price_d),
+                                "base_price": float(base_price_d),
+                                "hike_vs_last_pct": float(hike_last),
+                                "hike_vs_base_pct": float(hike_base),
+                                "quantity": item_spec["quantity"],
+                                "extra_cost": float(extra_cost_d),
+                                "severity": sev,
+                            }
+                        )
+                item_history.setdefault(item_key, []).append(new_price_d)
 
                 line_items.append(
                     InvoiceItem(
@@ -591,6 +642,23 @@ def seed_database(db: Session) -> bool:
             for line_item in line_items:
                 line_item.invoice_id = invoice.id
                 db.add(line_item)
+
+            try:
+                inv_dt = datetime.strptime(
+                    inv_spec["invoice_date"], "%Y-%m-%d"
+                ).replace(tzinfo=timezone.utc)
+            except ValueError:
+                inv_dt = datetime.now(timezone.utc)
+
+            for plog in pending_price_logs:
+                db.add(
+                    PriceChangeLog(
+                        vendor_id=vendor.id,
+                        invoice_id=invoice.id,
+                        recorded_at=inv_dt,
+                        **plog,
+                    )
+                )
 
     db.commit()
     return True

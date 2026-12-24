@@ -1,21 +1,37 @@
 """Deterministic financial audit engine for InvoiceGuard.
 
-Contains zero AI/LLM calls. Implements five deterministic verification checks:
-1. Indian GSTIN format + Mod-36 checksum validation
+Contains zero AI/LLM calls. Uses Decimal (ROUND_HALF_UP) for all monetary math
+and implements:
+1. Indian GSTIN format + Mod-36 checksum validation (+ live portal status)
 2. Line-item, subtotal, and GST math verification
-3. Duplicate invoice detection against historical records
-4. Vendor-level silent price-hike detection (>5% above historical average)
-5. MSME compliance guardrails (RCM applicability & Section 43B(h) 45-day deadline)
+3. HSN GST-slab validation
+4. Duplicate invoice detection against historical records
+5. Fuzzy + 3-baseline (last / avg / base) price-hike & creep detection
+6. MSME compliance guardrails (RCM applicability & Section 43B(h) 45-day deadline)
 """
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from difflib import SequenceMatcher
 import re
 from typing import Optional
 
+try:
+    from rapidfuzz import fuzz as _rapidfuzz
+except ImportError:
+    _rapidfuzz = None
+
 from sqlalchemy.orm import Session
 
-from gstin_verifier import GstinVerificationResult, verify_gstin_live, verify_gstin_offline
+from gstin_verifier import (
+    GSTIN_REGEX,
+    GstinVerificationResult,
+    compute_gstin_checksum,
+    verify_gstin_live,
+    verify_gstin_offline,
+)
 from hsn_validator import lookup_hsn_slab
 from models import Invoice, InvoiceItem, Vendor
 from schemas import (
@@ -27,14 +43,28 @@ from schemas import (
     LineItemAuditResult,
 )
 
-# Official 15-character Indian GSTIN pattern with valid state/UT codes (01-38, 97, 99)
-GSTIN_REGEX = re.compile(
-    r"^(0[1-9]|[1-2][0-9]|3[0-8]|97|99)[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"
-)
-GSTIN_CHARSET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+MONEY_QUANT = Decimal("0.01")
+MATH_TOLERANCE = Decimal("1.00")
+MSME_PAYMENT_TERM_DAYS = 45
+MSME_ALERT_WINDOW_DAYS = 7
+FUZZY_MATCH_THRESHOLD = 85.0
 
-MATH_TOLERANCE = 1.0
-PRICE_HIKE_THRESHOLD_PCT = 5.0
+
+def _d(value: float | int | str | Decimal) -> Decimal:
+    """Convert numeric input to Decimal cleanly via string representation."""
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _q_money(value: Decimal) -> Decimal:
+    """Round monetary Decimal to 2 decimal places using ROUND_HALF_UP."""
+    return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _q_pct(value: Decimal) -> Decimal:
+    """Round percentage Decimal to 2 decimal places using ROUND_HALF_UP."""
+    return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
 
 
 def _normalize_text(value: str) -> str:
@@ -42,21 +72,52 @@ def _normalize_text(value: str) -> str:
     return " ".join(value.strip().lower().split())
 
 
-def compute_gstin_checksum(gstin_prefix_14: str) -> str:
-    """Compute the 15th Mod-36 checksum character for the first 14 characters of a GSTIN."""
-    if len(gstin_prefix_14) != 14:
-        raise ValueError("GSTIN prefix must be exactly 14 characters.")
+def _normalize_item_name(value: str) -> str:
+    """Normalize item names by lowercasing, stripping punctuation, and collapsing whitespace."""
+    cleaned = re.sub(r"[^\w\s]", " ", value.lower())
+    return " ".join(cleaned.split())
 
-    normalized = gstin_prefix_14.upper()
-    total = 0
-    for index, char in enumerate(normalized):
-        code_point = GSTIN_CHARSET.index(char)
-        factor = 1 if index % 2 == 0 else 2
-        quotient, remainder = divmod(code_point * factor, 36)
-        total += quotient + remainder
 
-    check_code_point = (36 - (total % 36)) % 36
-    return GSTIN_CHARSET[check_code_point]
+def _normalize_hsn(hsn_code: Optional[str]) -> Optional[str]:
+    if not hsn_code:
+        return None
+    digits = "".join(ch for ch in hsn_code.strip() if ch.isdigit())
+    return digits[:4] if len(digits) >= 4 else (digits or None)
+
+
+def _token_set_similarity(a_norm: str, b_norm: str) -> float:
+    """Compute token-set similarity (0-100) using RapidFuzz or difflib fallback."""
+    if not a_norm or not b_norm:
+        return 0.0
+    if a_norm == b_norm:
+        return 100.0
+    if _rapidfuzz is not None:
+        return float(_rapidfuzz.token_set_ratio(a_norm, b_norm))
+
+    tokens_a = set(a_norm.split())
+    tokens_b = set(b_norm.split())
+    inter = sorted(tokens_a & tokens_b)
+    diff_ab = sorted(tokens_a - tokens_b)
+    diff_ba = sorted(tokens_b - tokens_a)
+    t0 = " ".join(inter)
+    t1 = " ".join(inter + diff_ab).strip()
+    t2 = " ".join(inter + diff_ba).strip()
+    scores = [
+        SequenceMatcher(None, t0, t1).ratio() * 100.0 if t0 else 0.0,
+        SequenceMatcher(None, t0, t2).ratio() * 100.0 if t0 else 0.0,
+        SequenceMatcher(None, t1, t2).ratio() * 100.0,
+    ]
+    return max(scores)
+
+
+def compute_effective_unit_price(item: ExtractedLineItem) -> Decimal:
+    """Return effective unit price (line_total / quantity when positive) as Decimal."""
+    qty = _d(item.quantity)
+    line_total = _d(item.line_total)
+    unit_price = _q_money(_d(item.unit_price))
+    if qty > Decimal("0") and line_total > Decimal("0"):
+        return _q_money(line_total / qty)
+    return unit_price
 
 
 def _find_vendor_by_name(db: Session, vendor_name: str) -> Optional[Vendor]:
@@ -72,7 +133,7 @@ def _find_vendor_by_name(db: Session, vendor_name: str) -> Optional[Vendor]:
 
 def validate_gstin(gstin: Optional[str], gst_amount: float = 0.0) -> list[AuditFlag]:
     """Validate an Indian 15-character GSTIN using regex and Mod-36 checksum."""
-    gst_exposure = round(max(0.0, gst_amount), 2)
+    gst_exposure = float(_q_money(max(Decimal("0.00"), _d(gst_amount))))
 
     if not gstin or not gstin.strip():
         if gst_exposure > 0:
@@ -123,13 +184,14 @@ def validate_gstin(gstin: Optional[str], gst_amount: float = 0.0) -> list[AuditF
 def verify_math_and_gst(
     invoice: ExtractedInvoice,
 ) -> tuple[list[AuditFlag], dict[int, list[AuditFlag]]]:
-    """Verify line-item totals, subtotal sum, GST composition, and grand total."""
+    """Verify line-item totals, subtotal sum, GST composition, and grand total using Decimal."""
     invoice_flags: list[AuditFlag] = []
     item_flags: dict[int, list[AuditFlag]] = defaultdict(list)
 
     for idx, item in enumerate(invoice.items):
-        expected_line_total = round(item.quantity * item.unit_price, 2)
-        diff = abs(expected_line_total - item.line_total)
+        expected_line_total = _q_money(_d(item.quantity) * _d(item.unit_price))
+        actual_line_total = _q_money(_d(item.line_total))
+        diff = abs(expected_line_total - actual_line_total)
         if diff > MATH_TOLERANCE:
             item_flags[idx].append(
                 AuditFlag(
@@ -137,46 +199,50 @@ def verify_math_and_gst(
                     category="MATH_ERROR",
                     message=(
                         f"Line item '{item.item_name}' math error: "
-                        f"{item.quantity:g} × ₹{item.unit_price:,.2f} = ₹{expected_line_total:,.2f}, "
-                        f"but billed ₹{item.line_total:,.2f} (discrepancy ₹{diff:,.2f})."
+                        f"{item.quantity:g} × ₹{float(_d(item.unit_price)):,.2f} = ₹{float(expected_line_total):,.2f}, "
+                        f"but billed ₹{float(actual_line_total):,.2f} (discrepancy ₹{float(_q_money(diff)):,.2f})."
                     ),
-                    financial_impact=round(diff, 2),
+                    financial_impact=float(_q_money(diff)),
                     item_name=item.item_name,
                 )
             )
 
     if invoice.items:
-        computed_subtotal = round(sum(item.line_total for item in invoice.items), 2)
-        subtotal_diff = abs(computed_subtotal - invoice.subtotal)
+        computed_subtotal = _q_money(
+            sum((_d(item.line_total) for item in invoice.items), Decimal("0.00"))
+        )
+        stated_subtotal = _q_money(_d(invoice.subtotal))
+        subtotal_diff = abs(computed_subtotal - stated_subtotal)
         if subtotal_diff > MATH_TOLERANCE:
             invoice_flags.append(
                 AuditFlag(
                     severity="HIGH",
                     category="MATH_ERROR",
                     message=(
-                        f"Subtotal mismatch: sum of line items is ₹{computed_subtotal:,.2f}, "
-                        f"but invoice states ₹{invoice.subtotal:,.2f} "
-                        f"(discrepancy ₹{subtotal_diff:,.2f})."
+                        f"Subtotal mismatch: sum of line items is ₹{float(computed_subtotal):,.2f}, "
+                        f"but invoice states ₹{float(stated_subtotal):,.2f} "
+                        f"(discrepancy ₹{float(_q_money(subtotal_diff)):,.2f})."
                     ),
-                    financial_impact=round(subtotal_diff, 2),
+                    financial_impact=float(_q_money(subtotal_diff)),
                 )
             )
 
-    computed_grand_total = round(
-        invoice.subtotal + invoice.cgst + invoice.sgst + invoice.igst, 2
+    computed_grand_total = _q_money(
+        _d(invoice.subtotal) + _d(invoice.cgst) + _d(invoice.sgst) + _d(invoice.igst)
     )
-    grand_total_diff = abs(computed_grand_total - invoice.grand_total)
+    stated_grand_total = _q_money(_d(invoice.grand_total))
+    grand_total_diff = abs(computed_grand_total - stated_grand_total)
     if grand_total_diff > MATH_TOLERANCE:
         invoice_flags.append(
             AuditFlag(
                 severity="HIGH",
                 category="MATH_ERROR",
                 message=(
-                    f"Grand total mismatch: subtotal + GST = ₹{computed_grand_total:,.2f}, "
-                    f"but invoice states ₹{invoice.grand_total:,.2f} "
-                    f"(discrepancy ₹{grand_total_diff:,.2f})."
+                    f"Grand total mismatch: subtotal + GST = ₹{float(computed_grand_total):,.2f}, "
+                    f"but invoice states ₹{float(stated_grand_total):,.2f} "
+                    f"(discrepancy ₹{float(_q_money(grand_total_diff)):,.2f})."
                 ),
-                financial_impact=round(grand_total_diff, 2),
+                financial_impact=float(_q_money(grand_total_diff)),
             )
         )
 
@@ -212,14 +278,14 @@ def check_duplicate(
 
     target_inv_no = _normalize_text(invoice.invoice_number)
     target_date = invoice.invoice_date.strip()
-    target_total = invoice.grand_total
+    target_total = _q_money(_d(invoice.grand_total))
 
     flags: list[AuditFlag] = []
     for existing in query.all():
         same_number = _normalize_text(existing.invoice_number) == target_inv_no
         same_date_and_total = (
             existing.invoice_date.strip() == target_date
-            and abs(existing.grand_total - target_total) <= 0.01
+            and abs(_q_money(_d(existing.grand_total)) - target_total) <= Decimal("0.01")
         )
         if not (same_number or same_date_and_total):
             continue
@@ -241,75 +307,197 @@ def check_duplicate(
                     f"('{existing.invoice_number}') for {vendor.name}: "
                     f"{' and '.join(reasons)}."
                 ),
-                financial_impact=round(invoice.grand_total, 2),
+                financial_impact=float(target_total),
             )
         )
 
     return flags
 
 
+@dataclass
+class PriceBaselineMetrics:
+    """Computed 3-baseline price comparison metrics for a single line item."""
+
+    matched_historical_name: str
+    last_price: float
+    avg_price: float
+    base_price: float
+    hike_vs_last_pct: float
+    hike_vs_base_pct: float
+    extra_cost: float
+
+
 def check_price_hikes(
     invoice: ExtractedInvoice,
     db: Session,
     exclude_invoice_id: Optional[int] = None,
-    threshold_pct: float = PRICE_HIKE_THRESHOLD_PCT,
-) -> tuple[dict[int, list[AuditFlag]], dict[int, float], dict[int, float]]:
-    """Flag line items priced >5% above the vendor's historical average unit price."""
+) -> tuple[dict[int, list[AuditFlag]], dict[int, PriceBaselineMetrics]]:
+    """Detect price hikes and cumulative creep using fuzzy matching & 3 Decimal baselines."""
     vendor = _find_vendor_by_name(db, invoice.vendor_name)
     if vendor is None:
-        return {}, {}, {}
+        return {}, {}
 
-    query = db.query(InvoiceItem).filter(InvoiceItem.vendor_id == vendor.id)
+    query = (
+        db.query(InvoiceItem, Invoice)
+        .join(Invoice, InvoiceItem.invoice_id == Invoice.id)
+        .filter(InvoiceItem.vendor_id == vendor.id)
+    )
     if exclude_invoice_id is not None:
         query = query.filter(InvoiceItem.invoice_id != exclude_invoice_id)
 
-    historical_prices: dict[str, list[float]] = defaultdict(list)
-    for hist_item in query.all():
-        historical_prices[_normalize_text(hist_item.item_name)].append(hist_item.unit_price)
+    rows = query.order_by(
+        Invoice.invoice_date.asc(), Invoice.id.asc(), InvoiceItem.id.asc()
+    ).all()
+
+    # Bucket historical records by normalized item name
+    buckets: dict[str, dict] = {}
+    for hist_item, hist_inv in rows:
+        norm_name = _normalize_item_name(hist_item.item_name)
+        if not norm_name:
+            continue
+        qty_d = _d(hist_item.quantity)
+        line_d = _d(hist_item.line_total)
+        eff_price = (
+            _q_money(line_d / qty_d)
+            if qty_d > Decimal("0") and line_d > Decimal("0")
+            else _q_money(_d(hist_item.unit_price))
+        )
+        if norm_name not in buckets:
+            buckets[norm_name] = {
+                "canonical_name": hist_item.item_name,
+                "hsn_norm": _normalize_hsn(hist_item.hsn_code),
+                "prices": [],
+            }
+        buckets[norm_name]["prices"].append(eff_price)
+        if not buckets[norm_name]["hsn_norm"]:
+            buckets[norm_name]["hsn_norm"] = _normalize_hsn(hist_item.hsn_code)
 
     item_flags: dict[int, list[AuditFlag]] = defaultdict(list)
-    avg_price_map: dict[int, float] = {}
-    hike_pct_map: dict[int, float] = {}
+    metrics_map: dict[int, PriceBaselineMetrics] = {}
 
     for idx, item in enumerate(invoice.items):
-        key = _normalize_text(item.item_name)
-        prices = historical_prices.get(key)
-        if not prices:
+        item_norm = _normalize_item_name(item.item_name)
+        item_hsn = _normalize_hsn(item.hsn_code)
+        if not item_norm or not buckets:
             continue
 
-        avg_price = sum(prices) / len(prices)
-        avg_price_map[idx] = round(avg_price, 2)
-        if avg_price <= 0:
+        matched_bucket = buckets.get(item_norm)
+        if matched_bucket is None:
+            best_score = 0.0
+            for hist_norm, bucket in buckets.items():
+                hist_hsn = bucket["hsn_norm"]
+                if item_hsn and hist_hsn and item_hsn != hist_hsn:
+                    continue
+                score = _token_set_similarity(item_norm, hist_norm)
+                if score >= FUZZY_MATCH_THRESHOLD and score > best_score:
+                    best_score = score
+                    matched_bucket = bucket
+
+        if matched_bucket is None or not matched_bucket["prices"]:
             continue
 
-        pct_increase = ((item.unit_price - avg_price) / avg_price) * 100.0
-        if pct_increase > threshold_pct:
-            extra_cost = (item.unit_price - avg_price) * item.quantity
-            rounded_pct = round(pct_increase, 2)
-            hike_pct_map[idx] = rounded_pct
-            severity = "HIGH" if pct_increase >= 15.0 else "MEDIUM"
+        prices: list[Decimal] = matched_bucket["prices"]
+        base_price = prices[0]
+        last_price = prices[-1]
+        avg_price = _q_money(sum(prices, Decimal("0.00")) / Decimal(len(prices)))
+        new_price = compute_effective_unit_price(item)
+        qty_d = _d(item.quantity)
+
+        hike_vs_last_pct = (
+            _q_pct(((new_price - last_price) / last_price) * Decimal("100"))
+            if last_price > Decimal("0")
+            else Decimal("0.00")
+        )
+        hike_vs_base_pct = (
+            _q_pct(((new_price - base_price) / base_price) * Decimal("100"))
+            if base_price > Decimal("0")
+            else Decimal("0.00")
+        )
+        extra_cost = (
+            _q_money((new_price - last_price) * qty_d)
+            if new_price > last_price
+            else Decimal("0.00")
+        )
+
+        metrics_map[idx] = PriceBaselineMetrics(
+            matched_historical_name=matched_bucket["canonical_name"],
+            last_price=float(last_price),
+            avg_price=float(avg_price),
+            base_price=float(base_price),
+            hike_vs_last_pct=float(hike_vs_last_pct),
+            hike_vs_base_pct=float(hike_vs_base_pct),
+            extra_cost=float(extra_cost),
+        )
+
+        # Tiered severity: track EVERY price increase
+        if hike_vs_last_pct >= Decimal("5.0") or hike_vs_base_pct >= Decimal("10.0"):
+            is_last_trigger = hike_vs_last_pct >= Decimal("5.0")
+            category = "PRICE_HIKE" if is_last_trigger else "CUMULATIVE_PRICE_CREEP"
+            ref_rate = last_price if is_last_trigger else base_price
+            ref_pct = hike_vs_last_pct if is_last_trigger else hike_vs_base_pct
+            msg = (
+                f"{'Silent price hike' if is_last_trigger else 'Cumulative price creep'} on "
+                f"'{item.item_name}': billed ₹{float(new_price):,.2f} vs "
+                f"{'last rate' if is_last_trigger else 'base rate'} ₹{float(ref_rate):,.2f} "
+                f"(+{float(ref_pct):.2f}%"
+                + (
+                    f", extra cost ₹{float(extra_cost):,.2f}"
+                    if extra_cost > Decimal("0")
+                    else ""
+                )
+                + ")."
+            )
             item_flags[idx].append(
                 AuditFlag(
-                    severity=severity,
+                    severity="HIGH",
+                    category=category,
+                    message=msg,
+                    financial_impact=float(extra_cost),
+                    item_name=item.item_name,
+                    previous_rate=float(ref_rate),
+                    new_rate=float(new_price),
+                    percentage_increase=float(ref_pct),
+                )
+            )
+        elif hike_vs_last_pct >= Decimal("3.0") or hike_vs_base_pct >= Decimal("5.0"):
+            is_last_trigger = hike_vs_last_pct >= Decimal("3.0")
+            category = "PRICE_HIKE" if is_last_trigger else "CUMULATIVE_PRICE_CREEP"
+            ref_rate = last_price if is_last_trigger else base_price
+            ref_pct = hike_vs_last_pct if is_last_trigger else hike_vs_base_pct
+            item_flags[idx].append(
+                AuditFlag(
+                    severity="MEDIUM",
+                    category=category,
+                    message=(
+                        f"Moderate {'price hike' if is_last_trigger else 'price creep'} on "
+                        f"'{item.item_name}': +{float(ref_pct):.2f}% vs ₹{float(ref_rate):,.2f} "
+                        f"(extra cost ₹{float(extra_cost):,.2f})."
+                    ),
+                    financial_impact=float(extra_cost),
+                    item_name=item.item_name,
+                    previous_rate=float(ref_rate),
+                    new_rate=float(new_price),
+                    percentage_increase=float(ref_pct),
+                )
+            )
+        elif hike_vs_last_pct > Decimal("0.0"):
+            item_flags[idx].append(
+                AuditFlag(
+                    severity="LOW",
                     category="PRICE_HIKE",
                     message=(
-                        f"Silent price hike on '{item.item_name}': billed ₹{item.unit_price:,.2f} "
-                        f"vs historical avg ₹{avg_price:,.2f} (+{rounded_pct:.2f}%, "
-                        f"extra cost ₹{extra_cost:,.2f})."
+                        f"Minor price increase tracked: +{float(hike_vs_last_pct):.2f}% "
+                        f"(billed ₹{float(new_price):,.2f} vs last ₹{float(last_price):,.2f})."
                     ),
-                    financial_impact=round(extra_cost, 2),
+                    financial_impact=float(extra_cost),
                     item_name=item.item_name,
-                    previous_rate=round(avg_price, 2),
-                    new_rate=round(item.unit_price, 2),
-                    percentage_increase=rounded_pct,
+                    previous_rate=float(last_price),
+                    new_rate=float(new_price),
+                    percentage_increase=float(hike_vs_last_pct),
                 )
             )
 
-    return dict(item_flags), avg_price_map, hike_pct_map
-
-
-MSME_PAYMENT_TERM_DAYS = 45
-MSME_ALERT_WINDOW_DAYS = 7
+    return dict(item_flags), metrics_map
 
 
 def _parse_invoice_date(date_str: str) -> Optional[date]:
@@ -385,7 +573,7 @@ def check_msme_compliance(
 def check_hsn_tax_slabs(
     line_items: list[ExtractedLineItem],
 ) -> dict[int, list[AuditFlag]]:
-    """Verify billed GST tax_rate against official Indian HSN tax slabs."""
+    """Verify billed GST tax_rate against official Indian HSN tax slabs using Decimal."""
     item_flags: dict[int, list[AuditFlag]] = defaultdict(list)
 
     for idx, item in enumerate(line_items):
@@ -397,9 +585,10 @@ def check_hsn_tax_slabs(
         if abs(item.tax_rate - official_rate) <= 0.5:
             continue
 
-        billed_tax = item.line_total * (item.tax_rate / 100.0)
-        expected_tax = item.line_total * (official_rate / 100.0)
-        tax_diff = round(abs(billed_tax - expected_tax), 2)
+        line_d = _d(item.line_total)
+        billed_tax = line_d * (_d(item.tax_rate) / Decimal("100"))
+        expected_tax = line_d * (_d(official_rate) / Decimal("100"))
+        tax_diff = _q_money(abs(billed_tax - expected_tax))
         direction = "overcharged" if item.tax_rate > official_rate else "undercharged"
 
         item_flags[idx].append(
@@ -408,9 +597,9 @@ def check_hsn_tax_slabs(
                 category="TAX_SLAB_MISMATCH",
                 message=(
                     f"HSN {matched_prefix} ({description}) official GST slab is {official_rate:g}%, "
-                    f"but billed {item.tax_rate:g}% ({direction} tax ₹{tax_diff:,.2f})."
+                    f"but billed {item.tax_rate:g}% ({direction} tax ₹{float(tax_diff):,.2f})."
                 ),
-                financial_impact=tax_diff,
+                financial_impact=float(tax_diff),
                 item_name=item.item_name,
             )
         )
@@ -430,13 +619,14 @@ def _calculate_risk_score(flags: list[AuditFlag]) -> int:
         "MATH_ERROR": 25,
         "TAX_SLAB_MISMATCH": 25,
         "PRICE_HIKE": 20,
+        "CUMULATIVE_PRICE_CREEP": 20,
         "RCM_COMPLIANCE": 15,
         "MSME_43BH": 15,
     }
     severity_bonus = {
         "HIGH": 10,
         "MEDIUM": 0,
-        "LOW": -10,
+        "LOW": -15,
     }
 
     score = 0
@@ -454,8 +644,8 @@ def _assemble_audit_result(
     gstin_verif: GstinVerificationResult,
     exclude_invoice_id: Optional[int] = None,
 ) -> AuditResultResponse:
-    """Run all deterministic checks and combine with GSTIN verification metadata."""
-    total_gst = invoice.cgst + invoice.sgst + invoice.igst
+    """Run all deterministic checks and combine with GSTIN & 3-baseline price metrics."""
+    total_gst = float(_q_money(_d(invoice.cgst) + _d(invoice.sgst) + _d(invoice.igst)))
     gstin_flags = validate_gstin(invoice.vendor_gstin, gst_amount=total_gst)
 
     if gstin_verif.status in ("Cancelled", "Suspended"):
@@ -467,13 +657,13 @@ def _assemble_audit_result(
                     f"Live GST portal reports GSTIN '{gstin_verif.gstin}' status as "
                     f"'{gstin_verif.status}'. Input Tax Credit of ₹{total_gst:,.2f} is blocked."
                 ),
-                financial_impact=round(max(0.0, total_gst), 2),
+                financial_impact=total_gst,
             )
         )
 
     math_invoice_flags, math_item_flags = verify_math_and_gst(invoice)
     duplicate_flags = check_duplicate(invoice, db, exclude_invoice_id=exclude_invoice_id)
-    hike_item_flags, avg_price_map, hike_pct_map = check_price_hikes(
+    hike_item_flags, price_metrics_map = check_price_hikes(
         invoice, db, exclude_invoice_id=exclude_invoice_id
     )
     hsn_item_flags = check_hsn_tax_slabs(invoice.items)
@@ -490,20 +680,32 @@ def _assemble_audit_result(
             + hsn_item_flags.get(idx, [])
         )
         all_line_flags.extend(combined_flags)
+        metrics = price_metrics_map.get(idx)
+
         line_item_results.append(
             LineItemAuditResult(
                 item=item,
                 is_flagged=bool(combined_flags),
                 flags=combined_flags,
-                historical_avg_price=avg_price_map.get(idx),
-                price_hike_pct=hike_pct_map.get(idx),
+                historical_avg_price=metrics.avg_price if metrics else None,
+                price_hike_pct=metrics.hike_vs_last_pct if metrics else None,
+                matched_historical_name=metrics.matched_historical_name if metrics else None,
+                last_price=metrics.last_price if metrics else None,
+                avg_price=metrics.avg_price if metrics else None,
+                base_price=metrics.base_price if metrics else None,
+                hike_vs_last_pct=metrics.hike_vs_last_pct if metrics else None,
+                hike_vs_base_pct=metrics.hike_vs_base_pct if metrics else None,
+                extra_cost=metrics.extra_cost if metrics else 0.0,
             )
         )
 
     all_flags = invoice_flags + all_line_flags
+    has_blocking_flag = any(f.severity in ("HIGH", "MEDIUM") for f in all_flags)
     risk_score = _calculate_risk_score(all_flags)
-    total_flagged_amount = round(sum(flag.financial_impact for flag in all_flags), 2)
-    status = "FLAGGED" if all_flags else "APPROVED"
+    total_flagged_amount = float(
+        _q_money(sum((_d(flag.financial_impact) for flag in all_flags), Decimal("0.00")))
+    )
+    status = "FLAGGED" if has_blocking_flag else "APPROVED"
 
     return AuditResultResponse(
         extracted_invoice=invoice,
