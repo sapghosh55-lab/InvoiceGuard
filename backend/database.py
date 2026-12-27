@@ -1,5 +1,6 @@
 """Database engine, session factory, and FastAPI dependency configuration."""
 
+import os
 from collections.abc import Generator
 from typing import Any
 
@@ -7,7 +8,11 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-SQLALCHEMY_DATABASE_URL = "sqlite:///./invoiceguard.db"
+SQLALCHEMY_DATABASE_URL = (
+    "sqlite:////tmp/invoiceguard.db"
+    if os.getenv("VERCEL")
+    else "sqlite:///./invoiceguard.db"
+)
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
