@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from schemas import ExtractedInvoice
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 EXTRACTION_TIMEOUT_SECONDS = 25.0
 
 ALLOWED_MIME_TYPES: dict[str, str] = {
@@ -89,7 +89,7 @@ def _validate_file_payload(file_bytes: bytes, mime_type: str) -> None:
 
 
 def _call_gemini_sync(
-    api_key: str, file_bytes: bytes, mime_type: str
+    api_key: str, file_bytes: bytes, mime_type: str, model_name: str = GEMINI_MODEL
 ) -> ExtractedInvoice:
     """Execute synchronous Gemini multimodal extraction with structured JSON schema."""
     client = genai.Client(
@@ -99,7 +99,7 @@ def _call_gemini_sync(
     file_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
 
     response = client.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model_name,
         contents=[
             file_part,
             "Parse this Indian GST invoice accurately according to the system instructions.",
@@ -125,8 +125,9 @@ async def extract_invoice_from_bytes(
     file_bytes: bytes, mime_type: str
 ) -> ExtractedInvoice:
     """Extract structured invoice data from raw image/PDF bytes via Gemini."""
-    load_dotenv()
+    load_dotenv(override=True)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model_name = os.getenv("GEMINI_MODEL", GEMINI_MODEL).strip() or GEMINI_MODEL
     if not api_key or api_key == "your_api_key_here":
         raise HTTPException(
             status_code=503,
@@ -147,7 +148,7 @@ async def extract_invoice_from_bytes(
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(_call_gemini_sync, api_key, file_bytes, normalized_mime),
+            asyncio.to_thread(_call_gemini_sync, api_key, file_bytes, normalized_mime, model_name),
             timeout=EXTRACTION_TIMEOUT_SECONDS,
         )
     except (TimeoutError, asyncio.TimeoutError) as exc:
